@@ -34,4 +34,10 @@ public class LikeHistory {
 	
 	@Column("reg_dt")
 	private LocalDateTime redDt;
+	
+	@Column("event_id")
+	private String eventId;
+	
+	@Column("event_dt")
+	private LocalDateTime eventDt;
 }
