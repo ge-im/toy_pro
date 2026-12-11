@@ -64,12 +64,19 @@ SISMEMBER
 SADD/SREM 반환값
 → 실제 상태 변경 판단
 
-SADD/SREM = 1
-→ eventId + event_dt 생성
-→ t_like_h01 INSERT
+SADD/SREM = 0
+→ History 생성하지 않음
+→ Like/Unlike 정책에 따른 Business Error
 
-History 실패
-→ Retry Stream 저장
+SADD/SREM = 1
+→ UUID eventId + event_dt 생성
+→ t_like_h01 최초 History 저장
+
+History 저장 실패
+→ Retry Stream XADD
+
+Retry Stream 저장 실패
+→ ERROR 로그 + API 실패
 ```
 
 ### 4.2 History Retry 전략
@@ -82,6 +89,7 @@ History 실패
 - DB 시스템 장애는 retryCount 증가하지 않음
 - 5회 실패 시 DLQ
 - DLQ 이후 운영자 확인
+- Like Service 최초 History 저장은 save(), Scheduler Retry INSERT는 ON CONFLICT(event_id) DO NOTHING 사용
 
 자세한 구조와 설명은 [like-history-retry-strategy](./feature_like/like-history-retry-strategy.md) 파일 참조
 
@@ -288,7 +296,7 @@ infra
 ```
 - Domain
     - Like 비즈니스 로직
-    - Redis / DB 접근에 대한 직접 의존 없음
+    - Redis / DB 기술 구현에 직접 의존하지 않고 Repository를 통해 접근
 
 - Infra (Redis)
     - Redis 설정 및 실행 책임

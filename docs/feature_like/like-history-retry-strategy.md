@@ -20,11 +20,25 @@ Redis 상태 변경 성공
 History는 API 요청 로그가 아니라 실제 Redis 상태 변경 이력이다.
 
 ```text
-SADD = 1 -> ADD History 기록
-SADD = 0 -> History 기록하지 않음
+SISMEMBER = true  (Like)
+-> LIKE_ALREADY_EXISTS
 
-SREM = 1 -> DELETE History 기록
-SREM = 0 -> History 기록하지 않음
+SISMEMBER = false (Unlike)
+-> OBJECT_NOT_FOUND
+
+SADD = 1
+-> ADD History 기록
+
+SADD = 0
+-> History 기록하지 않음
+-> LIKE_ALREADY_EXISTS
+
+SREM = 1
+-> DELETE History 기록
+
+SREM = 0
+-> History 기록하지 않음
+-> OBJECT_NOT_FOUND
 ```
 
 `SISMEMBER`는 사전 상태 검증에 사용하며 실제 변경 여부는 `SADD` / `SREM` 반환값으로 판단한다.
@@ -57,13 +71,27 @@ Redis SADD / SREM
      성공       실패
                  |
                  v
-          Redis Retry Stream
+		 Redis Retry Stream XADD
+				 |
+			+----+----+
+			|         |
+			v         v
+			성공       실패
+			API 완료   ERROR 로그
+					  -> error 전파
+					  -> API 실패
                  |
                  v
           Scheduler Consumer
                  |
                  v
           History 재처리
+		  
+
+Like Service의 최초 History 저장은 신규 History Entity에 대해 Repository save()를 사용한다.
+
+Retry Scheduler의 History 재저장에서는 eventId 멱등성을 위해
+INSERT ... ON CONFLICT(event_id) DO NOTHING을 사용한다.
 ```
 
 API 요청 내부에서 반복 DB Retry를 수행하지 않는다.
@@ -74,7 +102,10 @@ DB 장애 시 API latency 증가 및 Retry Storm이 발생할 수 있기 때문�
 
 ## 4. eventId
 
-History Retry 과정에서 동일 Event가 중복 저장되는 것을 방지하기 위해 상태 변경 Event마다 `eventId`를 생성한다.
+History Retry 과정에서 동일 Event가 중복 저장되는 것을 방지하기 위해 상태 변경 Event마다 `eventId(UUID) + event_dt`를 생성한다.
+
+eventId는 실제 SADD/SREM이 상태를 변경한 경우에만 UUID로 새로 생성한다.  
+event_dt는 해당 Redis 상태 변경 시점을 기록한다.
 
 ```text
 like_history_sn
@@ -84,9 +115,21 @@ event_id
 -> 논리적인 Like 상태 변경 Event 식별자
 ```
 
+eventId는 애플리케이션에서 UUID로 생성한다.
+
+동일 사용자/대상이라도 ADD -> DELETE -> ADD처럼 실제 상태 변경이 새로 발생할 때마다
+각각 별도의 eventId를 생성한다.
+
+Redis Stream ID는 eventId와 별개의 값이며 XADD 시 Redis가 생성한다.
+
 `t_like_h01.event_id`에는 UNIQUE 제약을 적용한다.
 
+
 Retry INSERT는 PostgreSQL의 `ON CONFLICT DO NOTHING`을 사용한다.
+
+위 ON CONFLICT 정책은 Scheduler의 Retry INSERT에 적용하며,  
+Like Service의 최초 History 저장은 일반 save()로 처리한다.
+
 
 ```sql
 INSERT INTO t_like_h01 (...)
@@ -101,7 +144,33 @@ ON CONFLICT (event_id) DO NOTHING;
 
 ---
 
-## 5. Redis Stream Consumer
+## 5. Redis Stream Event
+
+```text
+Retry Stream Key
+-> like:history:retry
+
+Payload
+-> {
+eventId
+targetType
+targetSn
+userSn
+actionType
+eventDt
+}
+```
+
+Retry Stream에는 History 재등록에 필요한 값만 저장한다.
+
+Stream ID는 Redis XADD에서 별도로 생성되며 eventId와 동일한 값이 아니다.
+
+retryCount는 Stream Payload에 포함하지 않고
+별도 Redis Hash(like:history:retry:count)에서 관리한다.
+
+---
+
+## 6. Redis Stream Consumer
 
 Retry Stream은 Consumer Group으로 처리한다.
 
@@ -126,7 +195,7 @@ Retry Scheduler는 오래된 Pending을 먼저 회수한 뒤 신규 Event를 처
 
 ---
 
-## 6. Retry Scheduler
+## 7. Retry Scheduler
 
 현재 프로젝트의 초기 구현값은 다음과 같다.
 
@@ -148,7 +217,7 @@ Stale Pending
 
 ---
 
-## 7. Retry Count
+## 8. Retry Count
 
 Redis Stream의 Delivery Count는 실제 History INSERT 실패 횟수와 다를 수 있으므로 DLQ 판단에 직접 사용하지 않는다.
 
@@ -183,7 +252,7 @@ MAX_RETRY_COUNT = 5
 
 ---
 
-## 8. DB 장애와 개별 Event 실패 구분
+## 9. DB 장애와 개별 Event 실패 구분
 
 ### DB 연결 / 시스템 장애
 
@@ -212,7 +281,7 @@ Retry Count >= 5
 
 ---
 
-## 9. Dead Letter Queue
+## 10. Dead Letter Queue
 
 최대 Retry 횟수를 초과한 Event는 별도 Redis Stream DLQ로 이동한다.
 
@@ -253,7 +322,7 @@ DLQ 저장 실패 시 Event 유실 가능성이 있기 때문이다.
 
 ---
 
-## 10. DLQ 이후 처리
+## 11. DLQ 이후 처리
 
 DLQ Event는 현재 Scheduler에서 자동 재처리하지 않는다.
 
@@ -281,7 +350,7 @@ DLQ
 
 ---
 
-## 11. Current Scope
+## 12. Current Scope
 
 현재 Retry 설계에서 구현할 범위는 다음과 같다.
 
